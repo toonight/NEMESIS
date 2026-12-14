@@ -228,6 +228,41 @@ def test_claims_and_their_supersession_history_both_survive(tmp_path: Path) -> N
     asyncio.run(scenario())
 
 
+def test_replay_rejects_a_race_with_the_first_writer(tmp_path: Path) -> None:
+    from nemesis._persistence import reader_lock, writer_lock
+
+    journal = tmp_path / "legacy.jsonl"
+    with pytest.raises(OSError, match="reopen"), reader_lock(journal), writer_lock(journal):
+        pass
+
+
+@pytest.mark.parametrize("with_lock", [True, False])
+def test_read_only_snapshot_replays_without_write_access(tmp_path: Path, with_lock: bool) -> None:
+    async def scenario() -> None:
+        graph = await JournalBackedGraphStore.open(tmp_path)
+        entity = await graph.upsert_entity(_domain("archived.example"))
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        journal = snapshot / graph.journal_path.name
+        journal.write_bytes(graph.journal_path.read_bytes())
+        journal.chmod(0o444)
+        lock = journal.with_name(journal.name + ".lock")
+        if with_lock:
+            lock.touch(mode=0o444)
+        snapshot.chmod(0o555)
+        try:
+            recovered = await JournalBackedGraphStore.open(snapshot)
+            assert recovered.entities() == (entity,)
+            assert lock.exists() == with_lock
+        finally:
+            snapshot.chmod(0o755)
+            journal.chmod(0o644)
+            if with_lock:
+                lock.chmod(0o644)
+
+    asyncio.run(scenario())
+
+
 def test_an_empty_directory_opens_as_an_empty_store(tmp_path: Path) -> None:
     """First run must not be a special case a deployment has to know about."""
 

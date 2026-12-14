@@ -30,6 +30,29 @@ def writer_lock(path: Path) -> Iterator[None]:
         yield
 
 
+@contextmanager
+def reader_lock(path: Path) -> Iterator[None]:
+    """Read a snapshot without requiring write access or creating sidecars.
+
+    A legacy copy may lack the lock. Every writer creates it before mutating
+    the journal and never removes it, so reject a race with its first writer.
+    """
+    sidecar = path.with_name(path.name + ".lock")
+    try:
+        handle = sidecar.open("rb")
+    except FileNotFoundError:
+        yield
+        if sidecar.exists():
+            raise OSError(f"{path} acquired a writer during replay; reopen the journal") from None
+        return
+    with handle:
+        if sys.platform == "win32":
+            msvcrt.locking(handle.fileno(), msvcrt.LK_RLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        yield
+
+
 def sync_parent(path: Path) -> None:
     """Persist a directory entry on platforms that support directory fsync."""
     if sys.platform != "win32":

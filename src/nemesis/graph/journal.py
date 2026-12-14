@@ -35,7 +35,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Final
 
-from nemesis._persistence import sync_parent, writer_lock
+from nemesis._persistence import reader_lock, sync_parent, writer_lock
 from nemesis.core.claims import Claim
 from nemesis.core.entities import Entity
 from nemesis.core.relationships import Relationship
@@ -100,7 +100,7 @@ class _Journal:
     def read(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        with writer_lock(self.path):
+        with reader_lock(self.path):
             self._expected = _stamp(self.path)
             return _lines(self.path)
 
