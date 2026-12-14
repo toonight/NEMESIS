@@ -41,13 +41,15 @@ import hashlib
 import json
 import os
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from nemesis._persistence import sync_parent, writer_lock
 from nemesis.core.authorization import AuthorizationDecision
 from nemesis.core.identity import ActorKind as ActorKind
 from nemesis.core.ids import IdPrefix, new_id
@@ -185,11 +187,9 @@ def make_event(
 class AppendOnlyAuditTrail:
     """A hash-chained audit trail persisted as one JSON object per line.
 
-    Satisfies :class:`nemesis.ports.storage.AuditSink`. Single-writer by construction: two
-    processes appending to one file would both chain onto the same head and fork the trail.
-    A concurrent writer is detected — the file size no longer matches what this instance
-    last wrote — and refused rather than merged, because merging two forks silently would
-    produce a trail that verifies and is still wrong.
+    Satisfies :class:`nemesis.ports.storage.AuditSink`. Independent writers serialize
+    the size check and append under one file lock. A writer whose snapshot has gone
+    stale must reopen the trail before it can append.
     """
 
     def __init__(self, path: Path | str) -> None:
@@ -212,6 +212,14 @@ class AppendOnlyAuditTrail:
 
     # -- AuditSink ------------------------------------------------------------
 
+    @contextmanager
+    def _writing(self) -> Iterator[None]:
+        try:
+            with self._lock, writer_lock(self._path):
+                yield
+        except OSError as exc:
+            raise AuditWriteError(f"failed to write audit trail at {self._path}: {exc}") from exc
+
     async def record(self, event: AuditEvent) -> AuditEvent:
         """Seal an event into the chain and append it. Returns the sealed event.
 
@@ -229,7 +237,7 @@ class AppendOnlyAuditTrail:
                 "previous_hash and entry_hash and never accepts them from a caller"
             )
 
-        with self._lock:
+        with self._writing():
             if self._unreadable_from_line is not None:
                 raise AuditWriteError(
                     f"{self._path} is unreadable from line {self._unreadable_from_line}; "
@@ -632,12 +640,7 @@ def _encode(event: AuditEvent) -> str:
 
 
 def _append_line(path: Path, line: str) -> int:
-    """Append one line durably and return the file's new size in bytes.
-
-    Written as a single ``write`` on a file opened for append, then fsynced, so that a
-    crash leaves either the whole entry or nothing where an interrupted buffered write
-    would leave a half-entry that reads as tampering.
-    """
+    """Flush and sync one record while the caller holds the writer lock."""
     existed = path.exists()
     with path.open("ab") as handle:
         handle.write((line + "\n").encode("utf-8"))
@@ -645,13 +648,7 @@ def _append_line(path: Path, line: str) -> int:
         os.fsync(handle.fileno())
         size = handle.tell()
     if not existed:
-        # fsync on the file does not commit the directory entry that names it; without
-        # this, the first event of a brand-new trail can survive in an unreachable inode.
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_parent(path)
     return size
 
 
@@ -676,9 +673,10 @@ def _scan(path: Path) -> _Scan:
     if not path.exists():
         return _Scan(events=(), size=0, malformed_line=None)
 
-    size = path.stat().st_size
+    data = path.read_bytes()
+    size = len(data)
     events: list[AuditEvent] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
         try:
             events.append(AuditEvent.model_validate(json.loads(line)))
         except (json.JSONDecodeError, ValidationError):

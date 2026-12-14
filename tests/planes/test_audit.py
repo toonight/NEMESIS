@@ -339,3 +339,41 @@ def test_a_result_set_renders_the_same_however_it_is_ordered(tmp_path: Path) -> 
     # readable and the digest still covers the whole set.
     assert forwards.endswith(",...]")
     assert domains[-1] not in forwards
+
+
+def test_independent_writers_cannot_fork_the_trail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from nemesis.audit import trail as audit
+
+    path = tmp_path / "audit.jsonl"
+    path.touch()
+    first, second = _trail(tmp_path), _trail(tmp_path)
+    entering, release = Event(), Event()
+    append = audit._append_line
+
+    def delayed(path: Path, line: str) -> int:
+        if not entering.is_set():
+            entering.set()
+            assert release.wait(timeout=10)
+        return append(path, line)
+
+    monkeypatch.setattr(audit, "_append_line", delayed)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(_record, first, "case.a", "a")
+        assert entering.wait(timeout=10)
+        competing = pool.submit(_record, second, "case.b", "b")
+        try:
+            competing.exception(timeout=0.5)
+        except TimeoutError:
+            pass  # A blocking writer must be allowed to resume before checking its result.
+        finally:
+            release.set()
+        writer.result()
+        with pytest.raises(AuditWriteError):
+            competing.result()
+    assert run(_trail(tmp_path).verify_chain())
+    assert run(_trail(tmp_path).entry_count()) == 1
