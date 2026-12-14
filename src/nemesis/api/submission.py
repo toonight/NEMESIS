@@ -50,9 +50,9 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, field_validator
 
-from nemesis.core.claims import Claim, ClaimKind, DerivationKind, Statement
+from nemesis.core.claims import Claim, ClaimKind, DerivationKind, Statement, StatementSubject
 from nemesis.core.entities import EntityType
 from nemesis.core.identity import Principal, Role
 from nemesis.core.temporal import TemporalExtent, require_utc, utcnow
@@ -114,6 +114,15 @@ class IncidentSubmission(BaseModel):
         description="The submitter's own ticket or case number, so they can correlate. Opaque "
         "to NEMESIS and never interpreted.",
     )
+
+    @field_validator("entity_key")
+    @classmethod
+    def _subject_fits(cls, value: str, info: ValidationInfo) -> str:
+        # Validate the exact domain value while errors still map to the HTTP field.
+        entity_type = info.data.get("entity_type")
+        if entity_type is not None:
+            TypeAdapter(StatementSubject).validate_python(f"{entity_type.value}:{value}")
+        return value
 
     @field_validator("observed_at")
     @classmethod

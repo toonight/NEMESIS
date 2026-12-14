@@ -114,6 +114,9 @@ _MODEL_DERIVATIONS = {DerivationKind.MODEL_ASSERTION, DerivationKind.STATISTICAL
 _EVIDENCE_BACKED_KINDS = {ClaimKind.OBSERVATION, ClaimKind.FACT}
 
 
+type StatementSubject = Annotated[str, Field(min_length=1, max_length=512)]
+
+
 class Statement(BaseModel):
     """The assertion itself, in a form both machines and analysts can read.
 
@@ -124,7 +127,7 @@ class Statement(BaseModel):
 
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
-    subject: Annotated[str, Field(min_length=1, max_length=512)]
+    subject: StatementSubject
     predicate: Annotated[str, Field(min_length=1, max_length=128)]
     obj: Annotated[str, Field(min_length=1, max_length=2048, alias="object")]
     qualifiers: dict[str, str] = Field(default_factory=dict)

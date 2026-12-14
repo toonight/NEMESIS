@@ -108,6 +108,18 @@ def test_a_submission_can_never_become_an_observation() -> None:
     assert "evidence" in str(refused.value).lower()
 
 
+def test_submission_subject_limit_includes_the_type_prefix(result: ScenarioResult) -> None:
+    client, _ = _client(result, rate_limiter=RateLimiter(per_hour=2))
+    headers = _credential()
+    key = "x" * (512 - len("domain:"))
+    body = _body() | {"entity_key": key}
+    assert client.post("/submissions", json=body, headers=headers).status_code == 201
+    rejected = client.post("/submissions", json=body | {"entity_key": key + "x"}, headers=headers)
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"][0]["loc"] == ["body", "entity_key"]
+    assert client.post("/submissions", json=body, headers=headers).status_code == 429
+
+
 def test_what_a_submission_actually_becomes(result: ScenarioResult) -> None:
     client, _ = _client(result)
     response = client.post("/submissions", json=_body(), headers=_credential(Role.ANALYST))
