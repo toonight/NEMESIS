@@ -13,10 +13,9 @@ invariant 11 asks for auditable. What is recorded is the *shape* — entity type
 period that expired, the sweep that ordered it — and never the value erased. A retention log
 that repeats what it deleted has kept it.
 
-**It survives a replay.** The graph is journal-backed and replayed on open, so an erasure that
-is not journalled as its own operation is undone the next time the process starts: the upsert
-that created the node is still on disk. That is why `GraphStore.erase_entity` exists on the
-port with that requirement written into it, and why the journal carries `OP_ERASE`.
+**It survives a replay.** The journal removes observations, aliases and incident edges for
+the erased entity. A value-free erasure record remains. Existing backups, separate claims
+and references embedded in other objects are outside this graph operation.
 
 **A legal hold outranks it.** A node named by a live instrument is reported as held, never
 erased, and the reference is recorded — so "we kept it" is as auditable as "we erased it".
@@ -112,7 +111,7 @@ class EnforcementReport(BaseModel):
         False whenever an erasure failed. A sweep that could not remove something must not
         report the graph as clean — that is the difference between enforcement and a report.
         """
-        return not self.failed
+        return not self.failed and not (self.dry_run and self.erased)
 
     def render(self) -> str:
         head = "would erase" if self.dry_run else "erased"
@@ -156,7 +155,24 @@ async def enforce_retention(
     nodes it is responsible for.
     """
     moment = now or clock()
-    report = sweep(tuple(entities), now=moment, legal_holds=legal_holds, policy=policy)
+    # Input may predate a merge or even refer to an identifier that has since
+    # been reassigned. Never authorize a deletion from that snapshot alone.
+    current: dict[str, Entity] = {}
+    for candidate in entities:
+        stored = await graph.get_entity(candidate.entity_id)
+        if stored is not None and stored.identity() == candidate.identity():
+            current[stored.entity_id] = stored
+        else:
+            current.setdefault(candidate.entity_id, candidate)
+
+    holds: dict[str, str] = {}
+    for held_id, reference in (legal_holds or {}).items():
+        held_entity = await graph.get_entity(held_id)
+        canonical = held_entity.entity_id if held_entity is not None else held_id
+        if reference:
+            holds[canonical] = reference
+
+    report = sweep(tuple(current.values()), now=moment, legal_holds=holds, policy=policy)
 
     erased: list[ErasureRecord] = []
     held: list[HeldRecord] = []
@@ -189,7 +205,7 @@ async def enforce_retention(
             erased.append(record)
             continue
         try:
-            removed = await graph.erase_entity(item.entity_id)
+            removed = await graph.erase_entity(item.entity_id, expected=current[item.entity_id])
         except Exception as exc:
             # Reported rather than raised: a sweep that dies halfway has erased some nodes and
             # recorded none of it, which is the worst of both outcomes.
@@ -199,8 +215,8 @@ async def enforce_retention(
             erased.append(record)
         else:
             failed.append(
-                f"{item.entity_type.value} {item.entity_id}: not present in the graph, so the "
-                "obligation to forget it cannot be discharged here"
+                f"{item.entity_type.value} {item.entity_id}: absent or changed since assessment; "
+                "reassess before erasing"
             )
 
     return EnforcementReport(

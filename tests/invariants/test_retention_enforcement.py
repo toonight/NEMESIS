@@ -211,3 +211,63 @@ def test_every_sweep_says_the_vault_is_not_covered() -> None:
         return (await enforce_retention(InMemoryGraphStore(), [], now=NOW)).render()
 
     assert "RETENTION IN THE VAULT: NOT IMPLEMENTED" in asyncio.run(scenario())
+
+
+def test_erasure_purges_aliases_and_preserves_unrelated_history(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        graph = await JournalBackedGraphStore.open(tmp_path)
+        lead = _entity(EntityType.HUMAN_IDENTITY_LEAD, "Synthetic Record", seen=STALE)
+        alias = lead.model_copy(update={"entity_id": new_id(IdPrefix.ENTITY)})
+        keep = _entity(EntityType.DOMAIN, "kept.example", seen=NOW)
+        keep_alias = keep.model_copy(update={"entity_id": new_id(IdPrefix.ENTITY)})
+        other = _entity(EntityType.DOMAIN, "other.example", seen=NOW)
+        for node in (lead, alias, keep, keep_alias, other):
+            await graph.upsert_entity(node)
+        for target in (alias, other):
+            await graph.add_relationship(
+                Relationship(
+                    edge_id=new_id(IdPrefix.EDGE),
+                    source_id=keep_alias.entity_id,
+                    target_id=target.entity_id,
+                    source_type=keep_alias.entity_type,
+                    target_type=target.entity_type,
+                    relation=RelationType.ASSOCIATED_WITH,
+                    extent=TemporalExtent.at(STALE),
+                    confidence=Opinion.vacuous(),
+                    pivot_method=PivotMethod.DIRECT_OBSERVATION,
+                )
+            )
+        report = await enforce_retention(graph, [alias], now=NOW)
+        assert len(report.erased) == 1
+        assert "synthetic record" not in graph.journal_path.read_text().lower()
+        restored = await JournalBackedGraphStore.open(tmp_path)
+        assert await restored.get_entity(alias.entity_id) is None
+        assert await restored.get_entity(keep_alias.entity_id) == keep
+        assert await restored.relationship_count() == 1
+        assert restored.relationships() == graph.relationships()
+
+    asyncio.run(scenario())
+
+
+def test_retention_uses_current_observation_and_canonical_holds() -> None:
+    async def scenario() -> None:
+        graph = InMemoryGraphStore()
+        lead = _entity(EntityType.HUMAN_IDENTITY_LEAD, "Synthetic Record", seen=STALE)
+        alias = lead.model_copy(update={"entity_id": new_id(IdPrefix.ENTITY)})
+        await graph.upsert_entity(lead)
+        await graph.upsert_entity(alias)
+        preview = await enforce_retention(graph, [alias], now=NOW, dry_run=True)
+        assert not preview.graph_is_compliant
+        for candidate, held in ((alias, lead), (lead, alias)):
+            report = await enforce_retention(
+                graph, [candidate], now=NOW, legal_holds={held.entity_id: "HOLD-1"}
+            )
+            assert len(report.held) == 1 and not report.erased
+        fresh = await graph.upsert_entity(
+            _entity(EntityType.HUMAN_IDENTITY_LEAD, "Synthetic Record", seen=NOW)
+        )
+        report = await enforce_retention(graph, [lead, alias], now=NOW)
+        assert not report.erased and not report.failed
+        assert await graph.get_entity(lead.entity_id) == fresh
+
+    asyncio.run(scenario())
