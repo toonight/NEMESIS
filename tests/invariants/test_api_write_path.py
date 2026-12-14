@@ -287,6 +287,36 @@ def test_a_submission_claim_is_built_the_same_way_outside_the_route() -> None:
     assert claim.supported_by_evidence == ()
 
 
+def test_retry_of_a_legacy_submission_keeps_its_id(result: ScenarioResult) -> None:
+    import asyncio
+
+    client, store = _client(result)
+    assertion = DEV.enrol("Ada", Role.ANALYST)
+    headers = {"Authorization": f"Assertion {assertion.model_dump_json()}"}
+    body = _body() | {"reporter_reference": "legacy-ticket"}
+    old = Claim.create(
+        kind=ClaimKind.HYPOTHESIS,
+        derivation=DerivationKind.EXTERNAL_REPORT,
+        asserted_by=ACTORS.verify(assertion).actor_id,
+        asserted_at=NOW,
+        valid_extent=TemporalExtent.at(NOW),
+        statement=Statement(
+            subject=f"domain:{body['entity_key']}",
+            predicate="was_reported_as_involved_in_an_incident",
+            obj=str(body["summary"]),
+            natural_language="Historical report.",
+            qualifiers={"reporter_reference": "legacy-ticket"},
+        ),
+    )
+    asyncio.run(store.record(old))
+    retry = client.post("/submissions", json=body, headers=headers)
+    assert retry.json()["claim_id"] == old.claim_id
+    assert store.claims() == (old,)
+    later = body | {"observed_at": (NOW + timedelta(days=1)).isoformat()}
+    assert client.post("/submissions", json=later, headers=headers).status_code == 201
+    assert len(store.claims()) == 2
+
+
 def test_submission_identity_preserves_occurrences_but_deduplicates_retries() -> None:
     principal = ACTORS.verify(DEV.enrol("Ada", Role.ANALYST))
     body = _body() | {"reporter_reference": "ticket-7"}

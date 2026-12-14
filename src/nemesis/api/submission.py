@@ -227,6 +227,23 @@ def submission_claim(
     )
 
 
+def legacy_submission_id(claim: Claim) -> str:
+    """Lookup key only. Historical reports omitted observation time from the triple."""
+    qualifiers = dict(claim.statement.qualifiers)
+    qualifiers.pop("observed_at")
+    return Claim.compute_id(
+        kind=claim.kind,
+        statement=claim.statement.model_copy(update={"qualifiers": qualifiers}),
+        derivation=claim.derivation,
+        asserted_by=claim.asserted_by,
+        supported_by_evidence=claim.supported_by_evidence,
+        derived_from_claims=claim.derived_from_claims,
+        rule_name=claim.rule_name,
+        rule_version=claim.rule_version,
+        model_identifier=claim.model_identifier,
+    )
+
+
 def check_may_submit(principal: Principal) -> None:
     """Refuse a principal whose roles do not include a writing one.
 
@@ -252,5 +269,6 @@ __all__ = [
     "SubmissionReceipt",
     "SubmissionRefusedError",
     "check_may_submit",
+    "legacy_submission_id",
     "submission_claim",
 ]

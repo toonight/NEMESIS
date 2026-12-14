@@ -45,6 +45,7 @@ from nemesis.api.submission import (
     SubmissionReceipt,
     SubmissionRefusedError,
     check_may_submit,
+    legacy_submission_id,
     submission_claim,
 )
 from nemesis.api.tenancy import TenantIsolationError, TenantStores
@@ -300,7 +301,19 @@ def build_app(
             except TenantIsolationError as isolated:
                 raise HTTPException(status_code=403, detail=str(isolated)) from isolated
 
-            stored = await store.record(submission_claim(submission, caller))
+            claim = submission_claim(submission, caller)
+            legacy_id = legacy_submission_id(claim)
+            legacy = await store.get(legacy_id)
+            # get() follows supersessions. Never return an unrelated replacement,
+            # or let a historical ID collapse two different observations again.
+            if (
+                legacy is not None
+                and legacy.claim_id == legacy_id
+                and legacy.valid_extent == claim.valid_extent
+            ):
+                stored = legacy
+            else:
+                stored = await store.record(claim)
             return SubmissionReceipt(
                 claim_id=stored.claim_id,
                 submitted_by=caller.describe(),
