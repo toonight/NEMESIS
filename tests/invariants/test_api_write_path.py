@@ -287,6 +287,26 @@ def test_a_submission_claim_is_built_the_same_way_outside_the_route() -> None:
     assert claim.supported_by_evidence == ()
 
 
+def test_submission_identity_preserves_occurrences_but_deduplicates_retries() -> None:
+    principal = ACTORS.verify(DEV.enrol("Ada", Role.ANALYST))
+    body = _body() | {"reporter_reference": "ticket-7"}
+
+    def report(when: str, delay: int) -> Claim:
+        return submission_claim(
+            IncidentSubmission.model_validate(body | {"observed_at": when}),
+            principal,
+            now=NOW + timedelta(days=delay),
+        )
+
+    first = report("2026-08-17T00:00:00Z", 1)
+    retry = report("2026-08-17T02:00:00+02:00", 2)
+    later = report("2026-08-18T00:00:00Z", 3)
+    assert retry.claim_id == first.claim_id
+    assert later.claim_id != first.claim_id
+    assert later.statement.qualifiers["reporter_reference"] == "ticket-7"
+    assert later.valid_extent == TemporalExtent.at(NOW + timedelta(days=1))
+
+
 def test_check_may_submit_raises_rather_than_returning_a_verdict() -> None:
     """A caller that forgets to check a boolean writes to the graph."""
     auditor = ACTORS.verify(DEV.enrol("Otto", Role.AUDITOR))

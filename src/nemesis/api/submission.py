@@ -202,17 +202,18 @@ def submission_claim(
     this function is only the thing that does not try to work around it.
     """
     moment = now or utcnow()
+    # Observation time is part of this report's assertion. Receipt time is not:
+    # resubmitting the same occurrence must not manufacture corroboration.
+    qualifiers = {"observed_at": submission.observed_at.isoformat()}
+    if submission.reporter_reference:
+        qualifiers["reporter_reference"] = submission.reporter_reference
     return Claim.create(
         kind=ClaimKind.HYPOTHESIS,
         statement=Statement(
             subject=f"{submission.entity_type.value}:{submission.entity_key}",
             predicate="was_reported_as_involved_in_an_incident",
             obj=submission.summary,
-            qualifiers=(
-                {"reporter_reference": submission.reporter_reference}
-                if submission.reporter_reference
-                else {}
-            ),
+            qualifiers=qualifiers,
             natural_language=(
                 f"{principal.describe()} reported {submission.entity_key} as involved in an "
                 f"incident observed at {submission.observed_at.isoformat()}."
