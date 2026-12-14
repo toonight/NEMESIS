@@ -109,6 +109,23 @@ def test_legacy_tombstone_only_purges_the_history_before_it(tmp_path: Path) -> N
     asyncio.run(scenario())
 
 
+def test_replay_keeps_sightings_separate(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        graph = await JournalBackedGraphStore.open(tmp_path)
+        entity = _domain("disjoint.example")
+        moment = entity.extent.known_from
+        for day in (0, 10, 3):
+            sighting = TemporalExtent.at(moment + timedelta(days=day))
+            await graph.upsert_entity(entity.model_copy(update={"extent": sighting}))
+        reopened = await JournalBackedGraphStore.open(tmp_path)
+        assert reopened.entities() == graph.entities()
+        extent = reopened.entities()[0].extent
+        assert extent.certainly_held_at(moment + timedelta(days=3))
+        assert not extent.certainly_held_at(moment + timedelta(days=4))
+
+    asyncio.run(scenario())
+
+
 def test_stale_writer_cannot_erase_a_concurrent_update(tmp_path: Path) -> None:
     async def scenario() -> None:
         first = await JournalBackedGraphStore.open(tmp_path)

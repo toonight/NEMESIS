@@ -14,10 +14,8 @@ opposing expert will ask when challenging an attribution, and a system that cann
 reconstruct its own past belief state cannot answer it.
 
 A third distinction, usually skipped and consequential here: an observation bounds a
-validity interval, it does not define it. Passive DNS reporting `first_seen` and
-`last_seen` tells you the relationship held *at least* over that window — not that it
-started or stopped there. Collapsing that into a closed interval manufactures precision
-that the source never provided. :class:`TemporalExtent` keeps the distinction.
+validity interval, it does not define it. Two sightings alone establish neither
+continuity between them nor the exact start or end of the relationship.
 """
 
 from __future__ import annotations
@@ -57,8 +55,8 @@ class TemporalExtent(BaseModel):
 
     Four points, ordered ``possible_from <= known_from <= known_until <= possible_until``:
 
-    - ``known_from`` / ``known_until``: the interval directly supported by observation.
-      We can defend this range.
+    - ``known_from`` / ``known_until``: first and last supported instants. When
+      observations are disjoint, only the listed segments are supported.
     - ``possible_from`` / ``possible_until``: the widest interval consistent with the
       evidence. ``None`` means unbounded in that direction — the relationship may have
       begun before our first sighting, or may still hold.
@@ -73,6 +71,8 @@ class TemporalExtent(BaseModel):
     known_until: datetime
     possible_from: datetime | None = None
     possible_until: datetime | None = None
+    # Keep the original four-field representation for continuous and legacy records.
+    segments: tuple[tuple[datetime, datetime], ...] = Field(default=(), exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
     def _check_ordering(self) -> Self:
@@ -80,6 +80,16 @@ class TemporalExtent(BaseModel):
         known_until = _require_utc(self.known_until, "known_until")
         if known_from > known_until:
             raise ValueError("known_from must not be after known_until")
+        if self.segments:
+            if self.segments[0][0] != known_from or self.segments[-1][1] != known_until:
+                raise ValueError("segments must span the known bounds")
+            previous = None
+            for start, end in self.segments:
+                start = _require_utc(start, "segment start")
+                end = _require_utc(end, "segment end")
+                if end < start or (previous is not None and start <= previous):
+                    raise ValueError("segments must be ordered, nonempty and disjoint")
+                previous = end
         if self.possible_from is not None:
             possible_from = _require_utc(self.possible_from, "possible_from")
             if possible_from > known_from:
@@ -114,12 +124,40 @@ class TemporalExtent(BaseModel):
         """True if the relationship may still hold."""
         return self.possible_until is None
 
+    @property
+    def known_windows(self) -> tuple[tuple[datetime, datetime], ...]:
+        return self.segments or ((self.known_from, self.known_until),)
+
+    def union(self, other: TemporalExtent) -> TemporalExtent:
+        """Coalesce overlapping observations, keeping every unsupported gap."""
+        windows: list[tuple[datetime, datetime]] = []
+        for start, end in sorted(self.known_windows + other.known_windows):
+            if windows and start <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            else:
+                windows.append((start, end))
+        return TemporalExtent(
+            known_from=windows[0][0],
+            known_until=windows[-1][1],
+            segments=tuple(windows) if len(windows) > 1 else (),
+            possible_from=(
+                min(self.possible_from, other.possible_from)
+                if self.possible_from is not None and other.possible_from is not None
+                else None
+            ),
+            possible_until=(
+                max(self.possible_until, other.possible_until)
+                if self.possible_until is not None and other.possible_until is not None
+                else None
+            ),
+        )
+
     def known_duration_seconds(self) -> float:
-        return (self.known_until - self.known_from).total_seconds()
+        return sum((end - start).total_seconds() for start, end in self.known_windows)
 
     def certainly_held_at(self, moment: datetime) -> bool:
         """True only inside the directly-observed window."""
-        return self.known_from <= moment <= self.known_until
+        return any(start <= moment <= end for start, end in self.known_windows)
 
     def possibly_held_at(self, moment: datetime) -> bool:
         """True anywhere the evidence does not exclude."""
@@ -134,7 +172,16 @@ class TemporalExtent(BaseModel):
         resolved to the same IP at the same time"), and using merely-possible overlap to
         justify a link is how weak correlations get promoted to apparent facts.
         """
-        return self.known_from <= other.known_until and other.known_from <= self.known_until
+        windows = other.known_windows
+        index = 0
+        for start, end in self.known_windows:
+            while index < len(windows) and windows[index][1] < start:
+                index += 1
+            if index == len(windows):
+                return False
+            if windows[index][0] <= end:
+                return True
+        return False
 
     def possibly_overlaps(self, other: TemporalExtent) -> bool:
         """Whether concurrency cannot be excluded. Useful to *rule out*, never to assert."""

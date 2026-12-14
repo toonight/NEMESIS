@@ -252,24 +252,24 @@ def assess_temporal_consistency(
             tolerance_days=tolerance.total_seconds() / 86400.0,
         )
 
-    ordered = sorted(extents, key=lambda extent: extent.known_from)
+    ordered = sorted(window for extent in extents for window in extent.known_windows)
     discontinuities: list[str] = []
-    reach = ordered[0].known_until
+    reach = ordered[0][1]
 
-    for extent in ordered[1:]:
-        gap = extent.known_from - reach
+    for start, end in ordered[1:]:
+        gap = start - reach
         if gap > tolerance:
             discontinuities.append(
                 f"{gap.days} day gap: evidence ends {reach.date().isoformat()} and does not "
-                f"resume until {extent.known_from.date().isoformat()}"
+                f"resume until {start.date().isoformat()}"
             )
-        reach = max(reach, extent.known_until)
+        reach = max(reach, end)
 
     return TemporalConsistency(
         is_coherent=not discontinuities,
-        extents_assessed=len(ordered),
-        earliest=ordered[0].known_from,
-        latest=max(extent.known_until for extent in ordered),
+        extents_assessed=len(extents),
+        earliest=ordered[0][0],
+        latest=reach,
         discontinuities=tuple(discontinuities),
         tolerance_days=tolerance.total_seconds() / 86400.0,
     )

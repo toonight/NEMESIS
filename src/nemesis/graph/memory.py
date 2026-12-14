@@ -58,29 +58,8 @@ the shortest paths first, which are the ones an explanation is actually about.
 
 
 def widen_extent(existing: TemporalExtent, incoming: TemporalExtent) -> TemporalExtent:
-    """The narrowest extent consistent with both observations.
-
-    The known window is the union of the two known windows: each side was directly
-    observed, so both intervals are defensible and the merge must keep them.
-
-    An unbounded possible bound (``None``) is *wider* than any timestamp, so it absorbs a
-    bounded one. Doing it the other way round — taking the bounded value because it is
-    "more informative" — manufactures a start or end date that no source established.
-    """
-    possible_from: datetime | None = None
-    if existing.possible_from is not None and incoming.possible_from is not None:
-        possible_from = min(existing.possible_from, incoming.possible_from)
-
-    possible_until: datetime | None = None
-    if existing.possible_until is not None and incoming.possible_until is not None:
-        possible_until = max(existing.possible_until, incoming.possible_until)
-
-    return TemporalExtent(
-        known_from=min(existing.known_from, incoming.known_from),
-        known_until=max(existing.known_until, incoming.known_until),
-        possible_from=possible_from,
-        possible_until=possible_until,
-    )
+    """Keep disjoint observations and the widest possible bounds."""
+    return existing.union(incoming)
 
 
 def _split_attribute_key(key: str) -> tuple[str, int | None]:

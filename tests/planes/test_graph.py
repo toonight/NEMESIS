@@ -146,6 +146,36 @@ def test_a_december_observation_of_march_activity_widens_the_extent_backwards() 
     assert run(store.entity_count()) == 1
 
 
+def test_two_sightings_do_not_establish_continuity() -> None:
+    from nemesis.attribute.dimensions import assess_temporal_consistency
+
+    early = TemporalExtent.at(MARCH_START)
+    late = TemporalExtent.at(DECEMBER)
+    merged = widen_extent(late, early)
+    assert not merged.certainly_held_at(JULY)
+    assert merged.possibly_held_at(JULY)
+    assert merged.known_overlaps(early) and merged.known_overlaps(late)
+    assert not TemporalExtent.at(JULY).known_overlaps(merged)
+    assert merged.known_duration_seconds() == 0
+    assert not assess_temporal_consistency([merged]).is_coherent
+    assert TemporalExtent.model_validate_json(merged.model_dump_json()) == merged
+
+
+def test_only_observed_windows_can_bridge_a_gap() -> None:
+    march = TemporalExtent.between(MARCH_START, MARCH_END)
+    merged = widen_extent(march, TemporalExtent.at(DECEMBER))
+    assert merged.known_duration_seconds() == march.known_duration_seconds()
+    assert widen_extent(merged, march) == merged
+    bridge = TemporalExtent.between(MARCH_END, DECEMBER)
+    assert widen_extent(merged, bridge) == TemporalExtent.between(MARCH_START, DECEMBER)
+    assert set(march.model_dump()) == {
+        "known_from",
+        "known_until",
+        "possible_from",
+        "possible_until",
+    }
+
+
 def test_widening_never_manufactures_a_bound_no_source_established() -> None:
     registrar_record = TemporalExtent.closed(MARCH_START, MARCH_END)
     passive_dns_sighting = TemporalExtent.between(JULY, JULY)

@@ -579,19 +579,6 @@ USE_RELATIONS: Final[frozenset[RelationType]] = frozenset(
 """Edges that record what a node was seen doing. Establish ``OBSERVED_USE`` and nothing else."""
 
 
-def _widen(left: TemporalExtent, right: TemporalExtent) -> TemporalExtent:
-    """The union of two observation windows, as a core-local helper.
-
-    ``nemesis.graph.memory.widen_extent`` does this already, and ``core`` may not import
-    ``graph``. Duplicating four lines is the import contract's price; the alternative is a core
-    module reaching up into a plane above it, which is the thing the contract exists to stop.
-    """
-    return TemporalExtent(
-        known_from=min(left.known_from, right.known_from),
-        known_until=max(left.known_until, right.known_until),
-    )
-
-
 def _independent_origins(claim_ids: Sequence[str], claims: Sequence[Claim]) -> int:
     """Distinct asserters behind a set of claims.
 
@@ -626,7 +613,7 @@ def _facet_from_edges(
     origins = _independent_origins(cited, claims)
     extent = edges[0].extent
     for edge in edges[1:]:
-        extent = _widen(extent, edge.extent)
+        extent = extent.union(edge.extent)
     return FacetAssessment(
         facet=facet,
         holder=holder,
