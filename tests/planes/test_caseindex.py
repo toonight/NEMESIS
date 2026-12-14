@@ -319,6 +319,30 @@ def test_actions_the_projection_does_not_model_are_ignored_without_complaint() -
     assert memory.unreadable == 0
 
 
+@pytest.mark.anyio
+async def test_rebuild_includes_the_first_of_100001_events() -> None:
+    oldest = new_id(IdPrefix.INVESTIGATION)
+    first = opened(oldest, seed="first.example", at=T0)
+    unrelated = first.model_copy(update={"action": "evidence.verify"})
+
+    class RecentEvents:
+        async def query(self, *, limit: int) -> list[AuditEvent]:
+            return ([first] + [unrelated] * 100_000)[-limit:]
+
+    memory = await rebuild_from(RecentEvents())
+    assert memory.investigation(oldest) is not None
+
+
+@pytest.mark.anyio
+async def test_rebuild_refuses_a_partial_history(tmp_path: Path) -> None:
+    trail = AppendOnlyAuditTrail(tmp_path / "audit.jsonl")
+    for seed in ("first.example", "second.example"):
+        await trail.record(opened(new_id(IdPrefix.INVESTIGATION), seed=seed, at=T0))
+    assert len((await rebuild_from(trail, limit=2)).investigations) == 2
+    with pytest.raises(ValueError, match="limit"):
+        await rebuild_from(trail, limit=1)
+
+
 # -- the trail the platform actually writes ----------------------------------------
 
 

@@ -43,6 +43,7 @@ this module at them would produce confident answers from evidence that cannot su
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -413,18 +414,25 @@ def rebuild(events: Iterable[AuditEvent]) -> AdversaryMemory:
     )
 
 
-async def rebuild_from(sink: object, *, limit: int = 100_000) -> AdversaryMemory:
+async def rebuild_from(sink: object, *, limit: int | None = None) -> AdversaryMemory:
     """Rebuild from an audit sink, reading the whole trail rather than a page of it.
 
     ``AuditSink.query`` defaults to ``limit=100``, which is a sensible default for a human
     reading recent activity and silently wrong for a projection — a memory built from the last
     hundred events would report an adversary as never before seen because their case was the
-    hundred-and-first. The limit is named here so the choice is visible.
+    hundred-and-first. An explicit limit is a safety budget: read one extra event
+    to detect overflow and refuse to present a partial projection as complete.
     """
     query = getattr(sink, "query", None)
     if query is None:
         raise TypeError("an audit sink that cannot be queried cannot be projected")
-    events: Sequence[AuditEvent] = await query(limit=limit)
+    if limit is not None and limit < 0:
+        raise ValueError("limit must not be negative")
+    # AuditSink accepts integer limits. No Python sequence can exceed sys.maxsize.
+    requested = sys.maxsize if limit is None else min(limit + 1, sys.maxsize)
+    events: Sequence[AuditEvent] = await query(limit=requested)
+    if limit is not None and len(events) > limit:
+        raise ValueError(f"audit history exceeds the requested limit of {limit} events")
     return rebuild(events)
 
 
