@@ -683,9 +683,9 @@ class FileSystemEvidenceVault:
         someone outside the organization.
         """
         with self._shared():
-            objects = self._enumerable_objects()
+            _, objects, _ = self._releasable_under_lock()
         if artifact_kind is None:
-            return objects
+            return tuple(objects)
         return tuple(obj for obj in objects if obj.artifact_kind is artifact_kind)
 
     async def export_bundle(self, *, requested_by: str, reason: str) -> EvidenceExportBundle:
@@ -696,8 +696,8 @@ class FileSystemEvidenceVault:
         withheld defeats withholding it.
         """
         with self._shared():
-            tip, releasable, withheld = self._releasable_under_lock()
-        return self._bundle(tip, releasable, withheld, requested_by=requested_by, reason=reason)
+            entries, releasable, withheld = self._releasable_under_lock()
+        return self._bundle(entries, releasable, withheld, requested_by=requested_by, reason=reason)
 
     async def export_snapshot(
         self, *, requested_by: str, reason: str
@@ -720,20 +720,35 @@ class FileSystemEvidenceVault:
         log grows; the snapshot does not, and it is the snapshot the package ships.
         """
         with self._shared():
-            tip, releasable, withheld = self._releasable_under_lock()
-            entries, _ = _parse_chain(self._read_log_lines())
+            entries, releasable, withheld = self._releasable_under_lock()
             anchors = self._read_anchors()
-        bundle = self._bundle(tip, releasable, withheld, requested_by=requested_by, reason=reason)
+        bundle = self._bundle(
+            entries, releasable, withheld, requested_by=requested_by, reason=reason
+        )
         return bundle, tuple(entries), anchors
 
-    def _releasable_under_lock(self) -> tuple[str, list[EvidenceObject], int]:
-        """The chain tip and what may leave, read together. Caller holds :meth:`_exclusive`."""
-        _, tip = self._chain_tip()
-        return tip, list(self._enumerable_objects()), self._quarantined_count()
+    def _releasable_under_lock(self) -> tuple[list[VaultLogEntry], list[EvidenceObject], int]:
+        """Use one verified snapshot per shared lock, never a cache across calls."""
+        entries = self._verified_entries()
+        objects: list[EvidenceObject] = []
+        withheld = 0
+        for evidence_id, seal in _sealed_in_order(entries).items():
+            try:
+                data = self._metadata_path(evidence_id).read_bytes()
+            except FileNotFoundError as exc:
+                raise MetadataCorruptedError(f"{evidence_id}: sealed metadata is missing") from exc
+            # Classify exactly the bytes whose hash the seal committed.
+            self._check_metadata_hash(evidence_id, data, seal)
+            stored = EvidenceObject.model_validate_json(data)
+            if stored.must_not_be_indexed:
+                withheld += 1
+            else:
+                objects.append(stored)
+        return entries, objects, withheld
 
     def _bundle(
         self,
-        tip: str,
+        entries: list[VaultLogEntry],
         releasable: list[EvidenceObject],
         withheld: int,
         *,
@@ -744,7 +759,7 @@ class FileSystemEvidenceVault:
             created_at=utcnow(),
             requested_by=requested_by,
             reason=reason,
-            vault_head=tip,
+            vault_head=entries[-1].entry_hash if entries else GENESIS_HASH,
             entries=tuple(
                 EvidenceExportEntry(
                     evidence_id=obj.evidence_id,
@@ -967,47 +982,19 @@ class FileSystemEvidenceVault:
             raise EvidenceNotFoundError(
                 f"{evidence_id} has metadata in the store but no seal entry in the chain"
             )
-        actual = hashlib.sha256(self._metadata_path(evidence_id).read_bytes()).hexdigest()
+        return self._check_metadata_hash(
+            evidence_id, self._metadata_path(evidence_id).read_bytes(), sealed
+        )
+
+    @staticmethod
+    def _check_metadata_hash(evidence_id: str, data: bytes, sealed: VaultLogEntry) -> str:
+        actual = hashlib.sha256(data).hexdigest()
         if actual != sealed.metadata_hash:
             raise MetadataCorruptedError(
                 f"{evidence_id}: stored metadata hashes to {actual} but the chain committed "
                 f"{sealed.metadata_hash}. The record was rewritten after sealing."
             )
         return actual
-
-    def _enumerable_objects(self) -> tuple[EvidenceObject, ...]:
-        entries, defects = _parse_chain(self._read_log_lines())
-        if defects:
-            raise VaultChainError(
-                f"the vault log does not verify, so nothing may be enumerated from it: {defects[0]}"
-            )
-        objects: list[EvidenceObject] = []
-        for evidence_id in _sealed_in_order(entries):
-            stored = self._read_metadata(evidence_id)
-            if stored is None:
-                continue
-            # The classification that keeps quarantined material out of a bulk read lives in
-            # the metadata, so enumerating from an unverified copy would let one edited file
-            # move MANDATORY_REPORT content into an export. That edit is exactly what the
-            # chain commits a metadata hash for; not checking it here wastes the commitment.
-            self._verify_metadata_against_chain(evidence_id)
-            if not stored.must_not_be_indexed:
-                objects.append(stored)
-        return tuple(objects)
-
-    def _quarantined_count(self) -> int:
-        entries, defects = _parse_chain(self._read_log_lines())
-        if defects:
-            raise VaultChainError(
-                f"the vault log does not verify, so its quarantine count means nothing: "
-                f"{defects[0]}"
-            )
-        return sum(
-            1
-            for evidence_id in _sealed_in_order(entries)
-            if (stored := self._read_metadata(evidence_id)) is not None
-            and stored.must_not_be_indexed
-        )
 
     def _unlogged_files(self, sealed: set[str]) -> tuple[list[str], tuple[EvidenceId, ...]]:
         """Files in the store that no seal entry accounts for.
@@ -1129,19 +1116,21 @@ class FileSystemEvidenceVault:
     def _chain_tip(self) -> tuple[int, str]:
         """The sequence and hash the next entry must build on.
 
-        Cross-checks the log against the recorded head and refuses on disagreement rather
-        than picking one. Extending a chain whose two records of its own tip disagree
-        buries the disagreement under a valid-looking new entry.
+        Refuse to extend a chain that disagrees with the recorded head.
         """
+        entries = self._verified_entries()
+        if not entries:
+            return -1, GENESIS_HASH
+        return entries[-1].sequence, entries[-1].entry_hash
+
+    def _verified_entries(self) -> list[VaultLogEntry]:
         entries, defects = _parse_chain(self._read_log_lines())
         if defects:
             raise VaultChainError("the log does not verify: " + "; ".join(defects))
         head_defects = self._check_recorded_head(entries)
         if head_defects:
             raise VaultChainError("; ".join(head_defects))
-        if not entries:
-            return -1, GENESIS_HASH
-        return entries[-1].sequence, entries[-1].entry_hash
+        return entries
 
     def _append(
         self,

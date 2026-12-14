@@ -376,6 +376,34 @@ def test_an_ordinary_read_of_quarantined_material_is_refused_and_conspicuous(
     assert kinds.count(VaultEntryKind.QUARANTINED_ACCESS) == 1
 
 
+def test_bulk_reads_verify_the_chain_once_per_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    vault = _vault(tmp_path)
+    for data in (b"one", b"two", b"three"):
+        run(vault.seal(_evidence(data), data))
+    read = Mock(wraps=vault._read_log_lines)
+    monkeypatch.setattr(vault, "_read_log_lines", read)
+    assert len(run(vault.list_evidence())) == 3
+    read.assert_called_once()
+    read.reset_mock()
+    run(vault.export_bundle(requested_by="analyst", reason="test"))
+    read.assert_called_once()
+    read.reset_mock()
+    _, entries, _ = run(vault.export_snapshot(requested_by="analyst", reason="test"))
+    assert len(entries) == 3
+    read.assert_called_once()
+
+
+def test_a_missing_sealed_record_cannot_silently_shrink_an_export(tmp_path: Path) -> None:
+    vault, evidence = _sealed(tmp_path)
+    (vault.root / "metadata" / f"{evidence.evidence_id}.json").unlink()
+    with pytest.raises(MetadataCorruptedError):
+        run(vault.export_snapshot(requested_by="analyst", reason="test"))
+
+
 def test_relabelled_metadata_is_caught_and_never_enumerated(tmp_path: Path) -> None:
     vault = _vault(tmp_path)
     artifact = b"content carrying a reporting obligation"
