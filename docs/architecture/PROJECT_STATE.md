@@ -1,6 +1,6 @@
 # Project state
 
-**Last updated: 2026-09-09.** How a future session finds its bearings quickly.
+**Last updated: 2026-12-13.** How a future session finds its bearings quickly.
 
 Everything below carries its epistemic label. These are never silently upgraded, and a
 label change is a documented event.
@@ -48,6 +48,29 @@ correct in shape and every hosted adapter as unconfirmed on the wire. The local 
 validated through its real localhost transport on 2026-09-11; that result does not validate a
 hosted dialect. See
 [docs/pilot/MULTI_PROVIDER.md](../pilot/MULTI_PROVIDER.md).
+
+---
+
+## Storage and submission guarantees (2026-12-13)
+
+**IMPLEMENTED**, verified locally with synthetic data.
+
+- `POST /submissions` validates the entire `type:key` subject (512 characters)
+  and rejects timestamps outside the UTC range with HTTP 422. The normalized
+  observation time participates in the report identity. Retries for the same instant
+  deduplicate across offsets. An exact retry of a current legacy report keeps its
+  original ID and receipt time. Previously lost occurrences cannot be inferred.
+- `TemporalExtent.known_windows` exposes the observed intervals. Disjoint observations
+  retain their gaps across merges and replay. Use the outer bounds for first/last
+  sighting only. Legacy four-field records still describe one interval; gaps can be
+  recovered only when the original observations remain in the journal.
+- An ordinary snapshot can be replayed read-only. Compaction of a legacy erasure
+  still requires a writable working copy. Leave active lock sidecars in place.
+- `rebuild_from` requests the complete history. An explicit limit now raises on
+  overflow. The current file-backed reader still materializes the trail in memory.
+- Bulk enumeration and export verify one chain and head under the shared lock,
+  authenticate each metadata record before classifying it, and refuse missing
+  sealed metadata. This does not replace artifact verification or external anchoring.
 
 ---
 
@@ -174,11 +197,11 @@ can be until a corpus of resolved cases exists.
 | Durable approval chain | `IMPLEMENTED` | Requests, decisions and issued capabilities are written down; a recovered capability still carries the signature it was issued with. |
 | Authenticated revocation | `IMPLEMENTED` | Signed by the issuing key and chained, so a forged withdrawal is detected and a *deleted* one is too — a signature alone does nothing about deletion, which is the more dangerous of the two. |
 | Durable graph and claims | `IMPLEMENTED` | Validated writes are synced before publication. Replay preserves correction times and revision links. Changes to relationship endpoints require new IDs. A stale journal writer must reopen. Replay reads the full history and erasure rewrites the retained records. |
-| Process isolation for Effects | `IMPLEMENTED` | One child process per operation: no signing key, killed by process group on deadline, and on macOS no socket and no write outside its job directory. The parent authors the audit record; the worker authors only what it did. **Wired to the pilot 2026-08-27, and that is what this row used to overstate:** `PilotMediator` held an `EffectsRegistry` and called `execute` on it, so the one path an untrusted model drives was the only unconfined one in the plane, while this row read `IMPLEMENTED` on the strength of the demonstration — the single caller that did confine. The mediator now takes an `EffectsExecutor` **with no default**: the reference pilot, evolution and standing sessions pass `IsolatedEffectsExecutor`; the two benchmarks and the Breaker arena pass `InProcessEffectsExecutor` by name, because a child process would measure spawn latency rather than the limiter. Measured through the mediator, not asserted: a pilot-driven simulation reports `mechanism=sandbox-exec; network=denied; writes=…; deadline=30s`, and the in-process path reports `mechanism=none; network=NOT DENIED` on the ruling rather than saying nothing. **Still macOS-only** — `sandbox-exec` is the mechanism and CI runs Ubuntu, where the fallback is a plain subprocess. |
+| Process isolation for Effects | `IMPLEMENTED` | One child process per operation: no signing key, killed by process group on deadline, and on macOS no socket and no write outside its job directory. The parent authors the audit record; the worker authors only what it did. **Wired to the pilot 2026-08-27, and that is what this row used to overstate:** `PilotMediator` held an `EffectsRegistry` and called `execute` on it, so the one path an untrusted model drives was the only unconfined one in the plane, while this row read `IMPLEMENTED` on the strength of the demonstration — the single caller that did confine. The mediator now takes an `EffectsExecutor` **with no default**: the reference pilot, evolution and standing sessions pass `IsolatedEffectsExecutor`; the two benchmarks and the Breaker arena pass `InProcessEffectsExecutor` by name, because a child process would measure spawn latency rather than the limiter. Measured through the mediator, not asserted: a pilot-driven simulation reports `mechanism=sandbox-exec; network=denied; writes=…; deadline=30s`, and the in-process path reports `mechanism=none; network=NOT DENIED` on the ruling rather than saying nothing. **Still macOS-only** — `sandbox-exec` is the mechanism and the Ubuntu quality job uses a plain subprocess. |
 | Kernel-enforced egress denial, per process | `IMPLEMENTED` (macOS) / `PROPOSED` (elsewhere) | `sandbox-exec` denies the effect process a socket, inherited by fork/exec descendants. It does **not** establish that nothing left the system: the profile is allow-default, and a review used `mach-lookup` to have LaunchServices start an unconfined process before those services were denied by name. |
 | Read confinement (allowlist) | `IMPLEMENTED` (macOS, both planes) | **ADR-0007's claim that a read allowlist "aborts CPython on this platform" was measured wrong on 2026-08-17.** The abort is *dyld*, not CPython — `/bin/echo` dies identically — and it happens because the allowlist was incomplete, not because one cannot work. Two missing pieces: `(literal "/")` (the union of top-level directories is not equivalent to allowing the root, which is read during path resolution) and the **resolved** interpreter prefix (`sys.base_prefix` reported a symlink; allowing it allowed nothing — the same `/var` vs `/private/var` failure, one layer up). `SandboxPolicy(confine_reads=True)` now denies reads by default. Verified against the real kernel: the job directory readable; the vault, the caller's SSH key, the shell history and **this platform's own source** denied. The Effects plane now generates its profile from `SandboxPolicy` instead of its own template — the two had already drifted (the local copy denied `mDNSResponder.dnsproxy`, the shared one did not). **Honest scope:** the worker *is* this package and must import it, so the package source stays readable to it via `read_allowed`; a bare probe cannot read it, the real worker must. Claiming otherwise survived exactly as long as it took to run the real worker, which then could not start. **Collection runs under it too** — measured 2026-08-17, unchanged, so the blocklist was never the constraint there; it was simply never replaced. ADR-0007 carries a dated amendment correcting its impossibility claim. |
 | Runtime import seal in the worker | `IMPLEMENTED` (defence in depth) | Stops the accidental import and the careless refactor. Bypassable from inside by `sys.meta_path` removal, `spec_from_file_location` or `exec`; not a boundary and documented as none. |
-| Process isolation for hostile collectors | `IMPLEMENTED` — **wired 2026-08-19** | `IsolatedCollector` runs a pivot in a child that cannot import the platform it feeds and cannot read the workspace, and its tests drive it directly. **Wired 2026-08-19, and measured rather than asserted:** a full `nemesis demo` now runs **6 hostile pivots in a confined child and 0 in the main process** — `separate_process=True`, `mechanism='sandbox-exec'`, `reaches_platform=False`. The decision lives in one function, `collect_confined`, because wiring the engine alone left the reference scenario's own collection path still running six pivots in-process. Fail-closed: a connector declaring hostile content without an `isolation_factory`, or without an `as_of` a child can be reconstructed with, is refused rather than run here. The first real connector made the fallback consequential: non-simulated hostile collection now also refuses a plain subprocess and requires kernel confinement. Pinned by tests that execute the decision rather than read it. **Still macOS-only** — `sandbox-exec` is the mechanism, it is deprecated by Apple, and CI runs Ubuntu, so CI does not exercise this. The policy is the mirror image of the Effects one — a collector may keep the network, because there the danger runs inward. |
+| Process isolation for hostile collectors | `IMPLEMENTED` — **wired 2026-08-19** | `IsolatedCollector` runs a pivot in a child that cannot import the platform it feeds and cannot read the workspace, and its tests drive it directly. **Wired 2026-08-19, and measured rather than asserted:** a full `nemesis demo` now runs **6 hostile pivots in a confined child and 0 in the main process** — `separate_process=True`, `mechanism='sandbox-exec'`, `reaches_platform=False`. The decision lives in one function, `collect_confined`, because wiring the engine alone left the reference scenario's own collection path still running six pivots in-process. Fail-closed: a connector declaring hostile content without an `isolation_factory`, or without an `as_of` a child can be reconstructed with, is refused rather than run here. The first real connector made the fallback consequential: non-simulated hostile collection now also refuses a plain subprocess and requires kernel confinement. Pinned by tests that execute the decision rather than read it. **Still macOS-only** — `sandbox-exec` is the mechanism, it is deprecated by Apple, and the dedicated macOS CI job exercises this path. The policy is the mirror image of the Effects one — a collector may keep the network, because there the danger runs inward. |
 | Faithful refusal records | `IMPLEMENTED` | A refusal is recorded from what the Effects plane knows, never from the capability under suspicion. |
 | Dual control | `REQUIRES_EXTERNAL_DATA` | Counts distinct subjects, which is only as strong as one-human-one-subject. The fixture issuer mints a subject per name presented. Unreachable today: every implemented class needs one approver. |
 | Identity provider | `SIMULATED` | Local development fixture only. Registered with a `DEVELOPMENT` ceiling, so an assertion from it claiming more is downgraded rather than believed. |
@@ -260,7 +283,7 @@ can be until a corpus of resolved cases exists.
 | Calibration harness | `IMPLEMENTED` | `nemesis calibrate`. Six structural properties, plus scores that state what they are conditional on. |
 | Robustness margin | `IMPLEMENTED` | A conclusion must survive losing a plantable fact. Laundering false-match rate 100% to 0%. See ADR-0004. |
 
-**2342 tests.** CI checks Ruff, formatting, mypy strict (313 source files), 15 plane contracts,
+**2357 tests.** CI checks Ruff, formatting, mypy strict (313 source files), 15 plane contracts,
 the prohibited-content scan, documented counts and the test suites. See the workflow for
 platform-specific gates.
 
@@ -278,7 +301,7 @@ platform-specific gates.
 | Quarantine pipeline for hostile artifacts | `IMPLEMENTED` — selector wired 2026-08-29 | Bytes enter quarantine before sealing. `ConfinedWhenReal` runs synthetic fixtures locally and real artifacts in a kernel-confined child; a missing, failed or unconfined analysis leaves real material HELD. The parent reports confinement from the process it launched. `seal_when_released` applies the decision at every sealing site. `MANDATORY_REPORT` has no automated release, and claims citing held artifacts are not recorded. The deployed selector replaced the earlier in-process-only analysis path; `StructuralAnalyser` remains the explicit local implementation, not the policy for real collection. Kernel enforcement is macOS-only; Linux confinement remains `PROPOSED`. |
 | External integrity anchoring (RFC 3161 / transparency log) | `REQUIRES_EXTERNAL_DATA` |
 | Independent calibration corpus | `REQUIRES_EXTERNAL_DATA` — the harness is built and runs (`nemesis calibrate`); what is missing is ground truth nobody in this project generated |
-| Kernel confinement, tested | `IMPLEMENTED` (macOS only) | A second CI job on `macos-latest`. Ubuntu can only watch the platform *refuse* to confine: `sandbox-exec` is the one kernel-level enforcement this project has, so on Linux 16 tests across three modules skipped and the suite still went green — the control was never executed by CI at all. The job asserts `sandbox_available()` **before** running anything and turns a skip into a failure, because a macOS job that silently skips the same tests reports a control as tested when nothing exercised it. Verified locally in both directions: 57 tests run here with zero skips, and both guards fire on simulated Linux output. A red job here means "the control could not be verified on this runner", not "the code is broken" — `sandbox-exec` is Apple-deprecated and Linux confinement (Landlock, then seccomp) remains the real answer. |
+| Kernel confinement, tested | `IMPLEMENTED` (macOS only) | The suite has 16 tests marked `@needs_sandbox` plus a separately gated pilot test. The macOS CI job checks availability, fails on any skip across the five confinement modules, then runs the invariant suite. |
 | Measurement provenance | `IMPLEMENTED` | `MeasurementProvenance`, stamped on every `CalibrationReport` and rendered above the headline. The protocol required since it was written that every figure carry the freeze digest it was measured under; the harness printed a Brier decomposition, an AUC and two false-match rates and carried none. Also stamps the resolved Python and runtime-dependency versions, which no digest over `src/nemesis` can cover: nothing in the freeze changes when `pydantic` does. Recorded, not asserted — a bump should make two numbers incomparable, not make CI red. |
 | Blind corpus apparatus (protocol milestones 2, 4, 5) | apparatus `IMPLEMENTED`, corpus `REQUIRES_EXTERNAL_DATA` | `nemesis corpus`. Roles separated **structurally**: an evaluator is handed `CaseInput` objects and there is no argument through which an answer could arrive. Three leaks closed because each would have made the blindness decorative — cases shuffled *before* identifiers are assigned, identifiers opaque, and `distinct_real_origins` (the field distinguishing laundering from honest corroboration) sealed in the label. A test runs evaluators that use only position and only identifier and requires chance; with the shuffle removed, position alone scores 0.83 and it fails. Answers sealed: unsealing is counted, refuses an unnamed actor or an unstated reason, keeps an append-only log, and a second opening annotates every figure below it as suspect. **The seal is tamper-evident, not encrypted, and not wired to the evidence vault** — the protocol claimed it was and has been corrected. **The figures are not calibration**: the cases are synthetic, and milestone 3 (controlled operations on infrastructure we own) is a question of cost rather than code. |
 | Robustness reported three ways | `IMPLEMENTED` | correct / declined / **wrong**, per attack class, never averaged. The first version returned one accuracy and counted a decline on a decidable case as incorrect: it scored `laundered` at **0.0000** when the engine had declined on all forty and reached an actionable band on none — the anti-laundering defence working exactly as designed. A reader would have concluded the opposite of the truth. Conflating "declined" with "wrong" is self-refuting in a platform whose thesis is that declining is a correct answer. |
@@ -341,9 +364,9 @@ Founder-level questions, with working defaults implemented so nothing is blocked
    selectivity decay, method ceilings, conflict and vacuity thresholds. All stated
    explicitly in code so they can be argued with; none derived from observed base rates.
 
-3. **Invariant 8 is weaker than ADR-0001 implies.** Effects cannot *import* the
-   intelligence platform, but shares a process with it. The security argument assumes a
-   process boundary that does not exist yet.
+3. **Kernel confinement is platform-specific.** The isolated executor uses a child
+   process. Only macOS supplies the kernel sandbox. Offline benchmarks also have an
+   explicit in-process executor and cannot demonstrate kernel confinement.
 
 4. **Evidence is not defensible against an insider.** No external anchor exists. The vault
    reports this itself rather than presenting a clean internal chain as proof — which is the
@@ -446,24 +469,16 @@ Founder-level questions, with working defaults implemented so nothing is blocked
 
 ---
 
-## CI does not exercise the strongest form of invariant 8
+## Interpreting CI results
 
-**Found 2026-08-18, by the documented-counts check on its first CI run.** The suite collects
-859 tests. On macOS 856 pass and 3 skip; on the Ubuntu runner **844 pass and 15 skip**, because
-the kernel-confinement tests are gated on `sandbox_available()` — that is `sandbox-exec`,
-which exists on macOS and nowhere else.
-
-The macOS-only limitation was already documented. What was not visible is the consequence:
-**the kernel-enforced half of Effects isolation is verified only on a developer laptop, and
-never by CI.** On the runner, invariant 8 rests on the import contracts alone. A green build
-therefore means less than it appears to, and this is the gap to close before anyone treats CI
-as the authority on that invariant — a macOS runner, or a Linux equivalent built on namespaces
-and seccomp.
-
-It also caught the badge claiming "856 passing", a macOS-specific number about to be published
-as universal. The badge now states tests *collected*, which is 859 everywhere.
+**IMPLEMENTED.** The Ubuntu quality job covers the full suite with platform-dependent
+skips. The macOS confinement job exercises the kernel controls separately. The badge
+counts collected tests, including opt-in model integrations and strict expected failures.
+The latter document rollback of the authorization store without an independent anchor.
+A passing run does not establish resistance to rollback.
 
 ---
+
 
 ## Next milestones
 

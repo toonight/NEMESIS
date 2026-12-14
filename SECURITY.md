@@ -52,8 +52,8 @@ Listed so nobody reports them as discoveries, and so nobody mistakes them for so
   and hostile-content collectors *do* run in confined child processes — measured, not
   asserted: a full reference run puts every dark-web pivot in a child with
   `separate_process=True`, `reaches_platform=False`. But the enforcement is `sandbox-exec`,
-  which exists on no other platform and is on Apple's deprecation path, and CI runs Ubuntu —
-  so **CI never exercises the kernel-enforced form at all**. Elsewhere invariant 8 falls back
+  which exists on no other platform and is on Apple's deprecation path. A dedicated macOS
+  CI job exercises it and rejects skipped confinement tests. Elsewhere invariant 8 falls back
   to static import contracts, which constrain an import graph and stop no subprocess or
   socket. Landlock or seccomp-bpf is the direction; neither is built.
 - **Insider tampering, and the rollback it enables.** No external anchor exists. The vault

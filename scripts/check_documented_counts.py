@@ -225,7 +225,7 @@ CLAIMS: Final[tuple[Claim, ...]] = (
     Claim("docs/calibration/PROTOCOL.md", r"\*\*(\d+) dials\*\*", "calibration_dials"),
     Claim(
         "docs/architecture/PROJECT_STATE.md",
-        r"on Linux (\d+) tests across three modules skipped",
+        r"(\d+) tests marked `@needs_sandbox`",
         "sandbox_gated_tests",
     ),
     Claim("docs/architecture/PROJECT_STATE.md", r"\*\*(\d+) dials\*\*", "calibration_dials"),
