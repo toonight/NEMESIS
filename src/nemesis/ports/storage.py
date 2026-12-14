@@ -107,16 +107,17 @@ class GraphStore(Protocol):
         """
         ...
 
-    async def erase_entity(self, entity_id: EntityId) -> bool:
-        """Forget a node and every edge touching it. Returns whether anything was there.
+    async def erase_entity(self, entity_id: EntityId, *, expected: Entity | None = None) -> bool:
+        """Forget a node and its edges only if the supplied snapshot is still current.
+
+        Return False when absent or changed. Compare and delete as one mutation.
 
         The only graph mutation that loses information, and it exists because retention is an
         obligation rather than a preference: a human-identity lead past its period must stop
         being held, and "held" includes being reachable through a traversal.
 
-        An implementation with a mutation journal must record the erasure as its own entry.
-        Otherwise the upsert that created the node is still on disk and the next replay
-        resurrects exactly what was undertaken to be forgotten.
+        A durable store must also remove the node and its incident edges from the live
+        journal, retaining only a value-free erasure record.
         """
         ...
 

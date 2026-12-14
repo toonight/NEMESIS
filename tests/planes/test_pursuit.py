@@ -240,12 +240,14 @@ class FakeGraph:
     async def entity_count(self) -> int:
         return len(self._by_id)
 
-    async def erase_entity(self, entity_id: str) -> bool:
+    async def erase_entity(self, entity_id: str, *, expected: Entity | None = None) -> bool:
         """Mirrors the port: drop the node and every edge touching it.
 
         Leaving the edges would leave dangling references to a node the platform has
         undertaken to forget, and a traversal would still show its shape.
         """
+        if expected is not None and self._by_id.get(entity_id) != expected:
+            return False
         if self._by_id.pop(entity_id, None) is None:
             return False
         self._by_key = {k: v for k, v in self._by_key.items() if v != entity_id}

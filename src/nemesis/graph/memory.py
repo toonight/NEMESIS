@@ -207,6 +207,15 @@ class InMemoryGraphStore:
 
     # -- writes ---------------------------------------------------------------
 
+    def _persist_entity(self, entity: Entity) -> None:
+        """Durable stores commit the validated input before publishing the merge."""
+
+    def _persist_relationship(self, relationship: Relationship) -> None:
+        """Durable stores commit the edge before indexing it."""
+
+    def _persist_erasure(self, canonical: str, aliases: set[str]) -> None:
+        """Durable stores remove the node's history before dropping its indexes."""
+
     async def upsert_entity(self, entity: Entity) -> Entity:
         """Insert, or merge into the entity already held for this ``(type, natural_key)``."""
         identity = entity.identity()
@@ -222,6 +231,7 @@ class InMemoryGraphStore:
             )
 
         if existing_id is None:
+            self._persist_entity(entity)
             self._entities[entity.entity_id] = entity
             self._by_identity[identity] = entity.entity_id
             self._canonical[entity.entity_id] = entity.entity_id
@@ -229,6 +239,7 @@ class InMemoryGraphStore:
             return entity
 
         merged = merge_entities(self._entities[existing_id], entity)
+        self._persist_entity(entity)
         self._entities[existing_id] = merged
         if entity.entity_id != existing_id:
             # Every identifier this thing was ever known by keeps resolving, so an edge
@@ -239,7 +250,10 @@ class InMemoryGraphStore:
             )
         return merged
 
-    async def erase_entity(self, entity_id: str) -> bool:
+    def _aliases(self, canonical: str) -> set[str]:
+        return {key for key, target in self._canonical.items() if target == canonical}
+
+    async def erase_entity(self, entity_id: str, *, expected: Entity | None = None) -> bool:
         """Remove a node and every edge touching it. Returns whether anything was there.
 
         Erasure is the one graph mutation that *loses* information, so it is deliberate about
@@ -253,7 +267,7 @@ class InMemoryGraphStore:
         """
         canonical = self._canonical.get(entity_id, entity_id)
         entity = self._entities.get(canonical)
-        if entity is None:
+        if entity is None or (expected is not None and entity != expected):
             return False
 
         def _touches(edge: Relationship) -> bool:
@@ -263,6 +277,8 @@ class InMemoryGraphStore:
             )
 
         doomed = {edge_id for edge_id, edge in self._relationships.items() if _touches(edge)}
+        aliases = self._aliases(canonical)
+        self._persist_erasure(canonical, aliases)
         for edge_id in doomed:
             self._relationships.pop(edge_id, None)
         self._incident.pop(canonical, None)
@@ -270,9 +286,8 @@ class InMemoryGraphStore:
             self._incident[other] = [eid for eid in edge_ids if eid not in doomed]
         self._entities.pop(canonical, None)
         self._by_identity.pop(entity.identity(), None)
-        for alias, target in list(self._canonical.items()):
-            if target == canonical:
-                self._canonical.pop(alias, None)
+        for alias in aliases:
+            self._canonical.pop(alias, None)
         return True
 
     async def add_relationship(self, relationship: Relationship) -> Relationship:
@@ -300,6 +315,17 @@ class InMemoryGraphStore:
                 f"{missing}: upsert both endpoints before relating them"
             )
 
+        existing = self._relationships.get(relationship.edge_id)
+        if existing is not None:
+            if (source, target) != (
+                self._canonical[existing.source_id],
+                self._canonical[existing.target_id],
+            ):
+                raise ValueError(f"cannot change endpoints of relationship {relationship.edge_id}")
+            if existing == relationship:
+                return existing
+
+        self._persist_relationship(relationship)
         self._relationships[relationship.edge_id] = relationship
         # A set, because a merge can collapse both endpoints onto one node; the edge must
         # then be indexed once, not twice.
@@ -507,6 +533,12 @@ class InMemoryClaimStore:
         self._reasons: dict[str, str] = {}
         self._named_as_contradictor: dict[str, set[str]] = {}
 
+    def _persist_claim(self, claim: Claim) -> None:
+        """Durable stores commit a new assertion before indexing it."""
+
+    def _persist_correction(self, claim_id: str, replacement: Claim, reason: str) -> None:
+        """Durable stores commit the versioned replacement before publishing either change."""
+
     async def record(self, claim: Claim) -> Claim:
         """Store a claim. Re-recording an existing claim id is a no-op.
 
@@ -517,6 +549,7 @@ class InMemoryClaimStore:
         stored = self._claims.get(claim.claim_id)
         if stored is not None:
             return stored
+        self._persist_claim(claim)
         self._claims[claim.claim_id] = claim
         self._index_contradictions(claim)
         return claim
@@ -558,6 +591,9 @@ class InMemoryClaimStore:
 
     async def supersede(self, claim_id: str, replacement: Claim, *, reason: str) -> Claim:
         """Replace a claim without deleting it. Both versions stay readable."""
+        return self._supersede(claim_id, replacement, reason=reason, replay=False)
+
+    def _supersede(self, claim_id: str, replacement: Claim, *, reason: str, replay: bool) -> Claim:
         if not reason.strip():
             raise ValueError("a supersession must state why; an unexplained edit is tampering")
 
@@ -580,8 +616,12 @@ class InMemoryClaimStore:
                 "make the supersession chain cyclic and the current version undefined"
             )
 
-        superseded_at = max(utcnow(), original.version.recorded_at)
-        self._claims[claim_id] = original.model_copy(
+        superseded_at = (
+            replacement.version.recorded_at
+            if replay
+            else max(utcnow(), original.version.recorded_at)
+        )
+        previous = original.model_copy(
             update={
                 "version": RecordVersion(
                     recorded_at=original.version.recorded_at,
@@ -600,6 +640,12 @@ class InMemoryClaimStore:
                 )
             }
         )
+        if replay:
+            if stored.version != replacement.version:
+                raise ValueError("correction version does not match its predecessor")
+        else:
+            self._persist_correction(claim_id, stored, reason)
+        self._claims[claim_id] = previous
         self._claims[replacement.claim_id] = stored
         self._index_contradictions(stored)
         self._replaced_by[claim_id] = replacement.claim_id

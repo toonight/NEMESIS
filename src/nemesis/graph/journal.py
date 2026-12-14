@@ -14,7 +14,7 @@ answers to the same question, and the two would diverge silently — which is ex
 of defect the last several reviews kept finding.
 
 So this persists the *mutations* and replays them, and the traversal stays the one that is
-already tested. Every write appends one line; opening replays the file. What that buys is
+already tested. Erasure compacts the journal. Other writes append. What that buys is
 durability and restart recovery. What it does not buy is scale or query performance, and the
 label says `IMPLEMENTED (durable)` rather than anything about a production datastore: replay
 is linear in history, and a deployment that outgrows that needs a real database and the SQL
@@ -30,11 +30,12 @@ answer and no error, which is worse than refusing to start.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Final
 
-from pydantic import ValidationError
-
+from nemesis._persistence import sync_parent, writer_lock
 from nemesis.core.claims import Claim
 from nemesis.core.entities import Entity
 from nemesis.core.relationships import Relationship
@@ -48,12 +49,7 @@ OP_RELATIONSHIP: Final = "relationship"
 OP_CLAIM: Final = "claim"
 OP_SUPERSEDE: Final = "supersede"
 OP_ERASE: Final = "erase"
-"""Erasure, journalled as its own operation.
-
-Without it the journal is a resurrection machine: the upsert that created a node is still on
-disk, so the next replay brings back exactly what a retention policy undertook to forget. The
-same reasoning that made supersession its own op — replay must reproduce the decision, not
-only the data."""
+"""Value-free tombstone retained after physical removal from the live journal."""
 
 
 class JournalError(RuntimeError):
@@ -61,16 +57,109 @@ class JournalError(RuntimeError):
 
 
 def _append(path: Path, op: str, payload: dict[str, Any]) -> None:
-    """One line per mutation, flushed before returning.
+    """Append a validated mutation under the writer lock, rolling back failed writes."""
+    data = _encode({"op": op, "payload": payload})
+    with path.open("a+b", buffering=0) as handle:
+        start = handle.seek(0, os.SEEK_END)
+        if start:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                data = b"\n" + data
+        try:
+            if handle.write(data) != len(data):
+                raise OSError("short journal write")
+            os.fsync(handle.fileno())
+            if not start:
+                sync_parent(path)
+        except OSError:
+            handle.truncate(start)
+            os.fsync(handle.fileno())
+            raise
 
-    Written before the in-memory store is updated by the callers below, so a crash between
-    the two loses nothing: replay is idempotent for upserts and the claim store rejects a
-    duplicate record on its own terms.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"op": op, "payload": payload}, sort_keys=True) + "\n")
-        handle.flush()
+
+def _encode(record: dict[str, Any]) -> bytes:
+    return (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    """Appends change length. Atomic compaction changes file identity."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_size
+
+
+class _Journal:
+    """Fence stale writers, including a second graph opened before a retention sweep."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._expected: tuple[int, int] | None = None
+
+    def read(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        with writer_lock(self.path):
+            self._expected = _stamp(self.path)
+            return _lines(self.path)
+
+    def checked_records(self) -> list[dict[str, Any]]:
+        with writer_lock(self.path):
+            self._check()
+            return _lines(self.path)
+
+    def _check(self) -> None:
+        if _stamp(self.path) != self._expected:
+            raise JournalError(f"{self.path} changed on disk; reopen before writing")
+
+    def append(self, op: str, payload: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with writer_lock(self.path):
+            self._check()
+            try:
+                _append(self.path, op, payload)
+            except OSError:
+                # A rolled-back first write may have created an empty journal.
+                if self._expected is None and self.path.exists() and not self.path.stat().st_size:
+                    self._expected = _stamp(self.path)
+                raise
+            self._expected = _stamp(self.path)
+
+    def replace(self, records: list[dict[str, Any]]) -> None:
+        """Commit a purge with a same-directory rename. Never copy old bytes to a backup."""
+        with writer_lock(self.path):
+            self._check()
+            temporary: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=self.path.parent, prefix=".graph-", delete=False
+                ) as handle:
+                    temporary = Path(handle.name)
+                    for record in records:
+                        handle.write(_encode(record))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                temporary.replace(self.path)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            self._expected = _stamp(self.path)
+
+
+def _without(records: list[dict[str, Any]], aliases: set[str]) -> list[dict[str, Any]]:
+    """Retain every unrelated operation in order, including earlier tombstones."""
+    kept = []
+    for record in records:
+        payload = record["payload"]
+        if record["op"] == OP_ENTITY and payload["entity_id"] in aliases:
+            continue
+        if record["op"] == OP_RELATIONSHIP and (
+            payload["source_id"] in aliases or payload["target_id"] in aliases
+        ):
+            continue
+        kept.append(record)
+    return kept
 
 
 def _lines(path: Path) -> list[dict[str, Any]]:
@@ -95,76 +184,81 @@ def _lines(path: Path) -> list[dict[str, Any]]:
 class JournalBackedGraphStore(InMemoryGraphStore):
     """The graph, with every mutation written down and replayed on open.
 
-    Subclasses rather than wraps, so the traversal, the temporal filtering and the
-    explanation machinery are the ones already under test. The only additions are an append
-    on write and a replay on open.
-
-    Replay goes through the **public** API — the same `upsert_entity` and `add_relationship`
-    a live write uses — rather than repopulating internals. Two reasons, and the second is
-    the one that matters: reaching into a base class's dictionaries means a rename breaks
-    persistence silently, and replaying through the front door means a journal that would
-    produce an invalid graph is refused by the same validators that would have refused it
-    live. A store cannot come up in a state it could never have reached.
+    Traversal, temporal filtering and explanations use the in-memory implementation.
+    Replay runs the same domain validators as live writes with persistence disabled.
+    Only valid legacy erasures can trigger compaction on open.
     """
 
     def __init__(self, root: Path | str) -> None:
         super().__init__()
-        self._path = Path(root) / GRAPH_JOURNAL
+        self._journal = _Journal(Path(root) / GRAPH_JOURNAL)
         self._replaying = False
 
     @classmethod
     async def open(cls, root: Path | str) -> JournalBackedGraphStore:
-        """Construct and replay. Async because replay uses the same writes a caller would."""
+        """Replay first. Compact legacy erasures only after validating the entire journal."""
         store = cls(root)
         store._replaying = True
-        try:
-            for number, record in enumerate(_lines(store._path), start=1):
-                try:
-                    if record["op"] == OP_ENTITY:
-                        await store.upsert_entity(Entity.model_validate(record["payload"]))
-                    elif record["op"] == OP_RELATIONSHIP:
-                        await store.add_relationship(Relationship.model_validate(record["payload"]))
-                    elif record["op"] == OP_ERASE:
-                        await store.erase_entity(str(record["payload"]["entity_id"]))
-                    else:
-                        raise JournalError(f"{store._path}:{number}: unknown op {record['op']!r}")
-                except (ValidationError, KeyError, ValueError) as exc:
+        records = store._journal.read()
+        retained: list[dict[str, Any]] = []
+        for number, record in enumerate(records, start=1):
+            try:
+                payload = record["payload"]
+                if record["op"] == OP_ENTITY:
+                    await store.upsert_entity(Entity.model_validate(payload))
+                elif record["op"] == OP_RELATIONSHIP:
+                    await store.add_relationship(Relationship.model_validate(payload))
+                elif record["op"] == OP_ERASE:
+                    key = payload["entity_id"]
+                    if not isinstance(key, str):
+                        raise ValueError("invalid erasure identifier")
+                    # Legacy journals appended a tombstone without purging earlier
+                    # observations. Remove only that prefix, preserving later re-use.
+                    current = await store.get_entity(key)
+                    if current is not None:
+                        retained = _without(retained, store._aliases(current.entity_id))
+                        await store.erase_entity(key)
+                else:
                     raise JournalError(
-                        f"{store._path}:{number} does not replay into a valid record: {exc}"
-                    ) from exc
-        finally:
-            store._replaying = False
+                        f"{store.journal_path}:{number}: unknown op {record['op']!r}"
+                    )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise JournalError(
+                    f"{store.journal_path}:{number} does not replay into a valid record: {exc}"
+                ) from exc
+            retained.append(record)
+        if len(retained) != len(records):
+            store._journal.replace(retained)
+            sync_parent(store.journal_path)
+        store._replaying = False
         return store
 
     @property
     def journal_path(self) -> Path:
-        return self._path
+        return self._journal.path
 
-    async def upsert_entity(self, entity: Entity) -> Entity:
-        stored = await super().upsert_entity(entity)
+    def _persist_entity(self, entity: Entity) -> None:
+        # Persist the input, not the merged result. Replay needs each pre-merge alias.
         if not self._replaying:
-            # The ARGUMENT, not the merged result — and the first version of this line said
-            # the opposite, confidently, in a comment. `upsert_entity` merges a new record
-            # into an existing one under the existing id, and registers the pre-merge id in
-            # an alias map so that an edge recorded against it is not orphaned. That map is
-            # built by the *sequence of calls*, so a journal of merged results replays a
-            # graph where those aliases never existed — and every edge naming a pre-merge id
-            # fails to replay. A mutation journal records the call, not the outcome.
-            _append(self._path, OP_ENTITY, entity.model_dump(mode="json"))
-        return stored
+            self._journal.append(OP_ENTITY, entity.model_dump(mode="json"))
 
-    async def erase_entity(self, entity_id: str) -> bool:
-        """Erase, and journal the erasure so a replay does not bring it back."""
-        erased = await super().erase_entity(entity_id)
+    def _persist_relationship(self, relationship: Relationship) -> None:
+        if not self._replaying:
+            self._journal.append(OP_RELATIONSHIP, relationship.model_dump(mode="json"))
+
+    def _persist_erasure(self, canonical: str, aliases: set[str]) -> None:
+        if not self._replaying:
+            retained = _without(self._journal.checked_records(), aliases)
+            retained.append({"op": OP_ERASE, "payload": {"entity_id": canonical}})
+            self._journal.replace(retained)
+
+    async def erase_entity(self, entity_id: str, *, expected: Entity | None = None) -> bool:
+        erased = await super().erase_entity(entity_id, expected=expected)
         if erased and not self._replaying:
-            _append(self._path, OP_ERASE, {"entity_id": entity_id})
+            # Rename is the commit point. Even if directory sync fails, the visible
+            # file and in-memory state must already agree.
+            sync_parent(self.journal_path)
         return erased
-
-    async def add_relationship(self, relationship: Relationship) -> Relationship:
-        stored = await super().add_relationship(relationship)
-        if not self._replaying:
-            _append(self._path, OP_RELATIONSHIP, stored.model_dump(mode="json"))
-        return stored
 
 
 class JournalBackedClaimStore(InMemoryClaimStore):
@@ -178,54 +272,52 @@ class JournalBackedClaimStore(InMemoryClaimStore):
 
     def __init__(self, root: Path | str) -> None:
         super().__init__()
-        self._path = Path(root) / CLAIM_JOURNAL
+        self._journal = _Journal(Path(root) / CLAIM_JOURNAL)
         self._replaying = False
 
     @classmethod
     async def open(cls, root: Path | str) -> JournalBackedClaimStore:
         store = cls(root)
         store._replaying = True
-        try:
-            for number, record in enumerate(_lines(store._path), start=1):
-                try:
-                    if record["op"] == OP_CLAIM:
-                        await store.record(Claim.model_validate(record["payload"]))
-                    elif record["op"] == OP_SUPERSEDE:
-                        await store.supersede(
-                            record["payload"]["claim_id"],
-                            Claim.model_validate(record["payload"]["replacement"]),
-                            reason=record["payload"]["reason"],
-                        )
-                    else:
-                        raise JournalError(f"{store._path}:{number}: unknown op {record['op']!r}")
-                except (ValidationError, KeyError, ValueError) as exc:
+        for number, record in enumerate(store._journal.read(), start=1):
+            try:
+                payload = record["payload"]
+                if record["op"] == OP_CLAIM:
+                    await store.record(Claim.model_validate(payload))
+                elif record["op"] == OP_SUPERSEDE:
+                    if not isinstance(payload["reason"], str):
+                        raise ValueError("invalid correction reason")
+                    store._supersede(
+                        payload["claim_id"],
+                        Claim.model_validate(payload["replacement"]),
+                        reason=payload["reason"],
+                        replay=True,
+                    )
+                else:
                     raise JournalError(
-                        f"{store._path}:{number} does not replay into a valid record: {exc}"
-                    ) from exc
-        finally:
-            store._replaying = False
+                        f"{store.journal_path}:{number}: unknown op {record['op']!r}"
+                    )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise JournalError(
+                    f"{store.journal_path}:{number} does not replay into a valid record: {exc}"
+                ) from exc
+        store._replaying = False
         return store
 
     @property
     def journal_path(self) -> Path:
-        return self._path
+        return self._journal.path
 
-    async def record(self, claim: Claim) -> Claim:
-        stored = await super().record(claim)
+    def _persist_claim(self, claim: Claim) -> None:
         if not self._replaying:
-            _append(self._path, OP_CLAIM, stored.model_dump(mode="json"))
-        return stored
+            self._journal.append(OP_CLAIM, claim.model_dump(mode="json"))
 
-    async def supersede(self, claim_id: str, replacement: Claim, *, reason: str) -> Claim:
-        stored = await super().supersede(claim_id, replacement, reason=reason)
-        if not self._replaying:
-            _append(
-                self._path,
-                OP_SUPERSEDE,
-                {
-                    "claim_id": claim_id,
-                    "replacement": stored.model_dump(mode="json"),
-                    "reason": reason,
-                },
-            )
-        return stored
+    def _persist_correction(self, claim_id: str, replacement: Claim, reason: str) -> None:
+        self._journal.append(
+            OP_SUPERSEDE,
+            {
+                "claim_id": claim_id,
+                "replacement": replacement.model_dump(mode="json"),
+                "reason": reason,
+            },
+        )

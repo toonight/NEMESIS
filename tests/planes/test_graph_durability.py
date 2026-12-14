@@ -88,6 +88,57 @@ def _claim(text: str) -> Claim:
 # --- The graph ----------------------------------------------------------------
 
 
+def test_legacy_tombstone_only_purges_the_history_before_it(tmp_path: Path) -> None:
+    import json
+
+    async def scenario() -> None:
+        graph = await JournalBackedGraphStore.open(tmp_path)
+        before = await graph.upsert_entity(_domain("old.example"))
+        after = _domain("new.example").model_copy(update={"entity_id": before.entity_id})
+        with graph.journal_path.open("a", encoding="utf-8") as journal:
+            for row in (
+                {"op": "erase", "payload": {"entity_id": before.entity_id}},
+                {"op": "entity", "payload": after.model_dump(mode="json")},
+            ):
+                journal.write(json.dumps(row) + "\n")
+        for _ in range(2):
+            recovered = await JournalBackedGraphStore.open(tmp_path)
+            assert recovered.entities() == (after,)
+            assert "old.example" not in recovered.journal_path.read_text()
+
+    asyncio.run(scenario())
+
+
+def test_stale_writer_cannot_erase_a_concurrent_update(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        first = await JournalBackedGraphStore.open(tmp_path)
+        original = await first.upsert_entity(_domain("existing.example"))
+        stale = await JournalBackedGraphStore.open(tmp_path)
+        latest = await first.upsert_entity(original.model_copy(update={"labels": ("updated",)}))
+        with pytest.raises(JournalError, match="changed on disk"):
+            await stale.erase_entity(original.entity_id, expected=original)
+        assert not await first.erase_entity(original.entity_id, expected=original)
+        assert (await JournalBackedGraphStore.open(tmp_path)).entities() == (latest,)
+
+    asyncio.run(scenario())
+
+
+def test_bad_revision_cannot_rewrite_the_correction_time(tmp_path: Path) -> None:
+    import json
+
+    async def scenario() -> None:
+        store = await JournalBackedClaimStore.open(tmp_path)
+        old = await store.record(_claim("original"))
+        await store.supersede(old.claim_id, _claim("corrected"), reason="revision")
+        records = [json.loads(line) for line in store.journal_path.read_text().splitlines()]
+        records[-1]["payload"]["replacement"]["version"]["revision"] += 1
+        store.journal_path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        with pytest.raises(JournalError, match="version"):
+            await JournalBackedClaimStore.open(tmp_path)
+
+    asyncio.run(scenario())
+
+
 def test_a_graph_written_by_one_process_is_read_by_the_next(tmp_path: Path) -> None:
     """Written through one store, read through a second opened over the same directory."""
 
@@ -283,5 +334,100 @@ def test_an_edge_recorded_against_a_pre_merge_id_still_replays(tmp_path: Path) -
         reopened = await JournalBackedGraphStore.open(tmp_path)
         assert await reopened.relationship_count() == 1
         assert await reopened.entity_count() == 2
+
+    asyncio.run(scenario())
+
+
+def test_correction_dates_survive_restarts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        store = await JournalBackedClaimStore.open(tmp_path)
+        first = await store.record(_claim("first"))
+        second = await store.supersede(first.claim_id, _claim("second"), reason="revised")
+        await store.supersede(second.claim_id, _claim("third"), reason="corrected")
+        later = utcnow() + timedelta(days=10)
+        monkeypatch.setattr("nemesis.graph.memory.utcnow", lambda: later)
+        for _ in range(2):
+            recovered = await JournalBackedClaimStore.open(tmp_path)
+            assert recovered.claims() == store.claims()
+
+    asyncio.run(scenario())
+
+
+def test_edge_id_cannot_move_to_new_endpoints(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        graph = await JournalBackedGraphStore.open(tmp_path)
+        a, b, c, d = [_domain(f"{letter}.example") for letter in "abcd"]
+        for entity in (a, b, c, d):
+            await graph.upsert_entity(entity)
+        edge = await graph.add_relationship(_edge(a, b))
+        assert await graph.add_relationship(edge) == edge
+        with pytest.raises(ValueError, match="endpoint"):
+            await graph.add_relationship(_edge(c, d).model_copy(update={"edge_id": edge.edge_id}))
+        for store in (graph, await JournalBackedGraphStore.open(tmp_path)):
+            result = await store.neighbourhood(GraphQuery(entity_id=a.entity_id))
+            assert {e.entity_id for e in result.entities} == {a.entity_id, b.entity_id}
+            assert not await store.explain_connection(a.entity_id, c.entity_id)
+            assert await store.relationship_count() == 1
+
+    asyncio.run(scenario())
+
+
+def test_failed_mutations_are_invisible(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("out of space")
+
+    async def scenario() -> None:
+        graph = await JournalBackedGraphStore.open(tmp_path)
+        claims = await JournalBackedClaimStore.open(tmp_path)
+        a = await graph.upsert_entity(_domain("a.example"))
+        b = await graph.upsert_entity(_domain("b.example"))
+        edge = _edge(a, b)
+        first, second = await claims.record(_claim("first")), _claim("second")
+        c = _domain("c.example")
+        with monkeypatch.context() as patch:
+            patch.setattr("nemesis.graph.journal._append", fail)
+            with pytest.raises(OSError):
+                await graph.upsert_entity(c)
+            with pytest.raises(OSError):
+                await graph.add_relationship(edge)
+            with pytest.raises(OSError):
+                await claims.record(second)
+            with pytest.raises(OSError):
+                await claims.supersede(first.claim_id, second, reason="revised")
+        recovered = await JournalBackedGraphStore.open(tmp_path)
+        assert graph.entities() == recovered.entities() == (a, b)
+        assert graph.relationships() == recovered.relationships() == ()
+        assert (
+            claims.claims() == (await JournalBackedClaimStore.open(tmp_path)).claims() == (first,)
+        )
+        assert claims.supersession_reason(first.claim_id) is None
+        await graph.upsert_entity(c)
+        await graph.add_relationship(edge)
+        await claims.supersede(first.claim_id, second, reason="revised")
+        assert (await JournalBackedClaimStore.open(tmp_path)).claims() == claims.claims()
+
+    asyncio.run(scenario())
+
+
+def test_failed_sync_preserves_the_old_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(fd: int) -> None:
+        raise OSError("sync failed")
+
+    async def scenario() -> None:
+        graph = await JournalBackedGraphStore.open(tmp_path)
+        saved = await graph.upsert_entity(_domain("saved.example"))
+        original = graph.journal_path.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr("os.fsync", fail)
+            with pytest.raises(OSError):
+                await graph.upsert_entity(_domain("new.example"))
+            with pytest.raises(OSError):
+                await graph.erase_entity(saved.entity_id)
+        assert graph.journal_path.read_bytes() == original
+        assert not list(tmp_path.glob(".graph-*"))
+        assert graph.entities() == (saved,)
+        assert (await JournalBackedGraphStore.open(tmp_path)).entities() == (saved,)
 
     asyncio.run(scenario())
