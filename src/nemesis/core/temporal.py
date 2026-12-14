@@ -47,7 +47,10 @@ def require_utc(value: datetime, field: str = "timestamp") -> datetime:
 def _require_utc(value: datetime, field: str) -> datetime:
     if value.tzinfo is None:
         raise ValueError(f"{field} must be timezone-aware; naive datetimes are a correctness bug")
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as exc:
+        raise ValueError(f"{field} is outside the representable UTC range") from exc
 
 
 class TemporalExtent(BaseModel):

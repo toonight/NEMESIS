@@ -314,6 +314,15 @@ def test_check_may_submit_raises_rather_than_returning_a_verdict() -> None:
         check_may_submit(auditor)
 
 
+@pytest.mark.parametrize("when", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"])
+def test_submission_outside_utc_range_is_a_client_error(result: ScenarioResult, when: str) -> None:
+    client, _ = _client(result)
+    body = _body() | {"observed_at": when}
+    response = client.post("/submissions", json=body, headers=_credential())
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "observed_at"]
+
+
 @pytest.mark.parametrize("observed_at", ["2026-09-05T12:00:00", "2026-09-05"])
 def test_a_naive_submission_date_is_a_client_error(result, observed_at):
     client, _ = _client(result)
